@@ -4221,12 +4221,26 @@ def dispatch_command(cmd: str) -> None:
         )
         sys.exit(0)
     elif cmd == "check-update":
-        if len(sys.argv) < 3:
+        args = sys.argv[2:]
+        if args and args[0] == "--":
+            args = args[1:]
+            allow_dash = True
+        else:
+            allow_dash = False
+        if not args:
             print("Usage: graphify check-update <path>", file=sys.stderr)
+            sys.exit(1)
+        target = args[0]
+        watch_path = Path(target).resolve()
+        if not watch_path.exists():
+            if not allow_dash and target.startswith("-"):
+                print(f"error: unknown check-update option: {target}", file=sys.stderr)
+            else:
+                print(f"error: path not found: {watch_path}", file=sys.stderr)
             sys.exit(1)
         from graphify.watch import check_update
 
-        check_update(Path(sys.argv[2]).resolve())
+        check_update(watch_path)
         sys.exit(0)
     elif cmd == "tree":
         # Emit a D3 v7 collapsible-tree HTML view of graph.json:
