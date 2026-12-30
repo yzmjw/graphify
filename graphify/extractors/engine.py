@@ -40,7 +40,8 @@ def _csharp_namespace_id(dotted_name: str) -> str:
 _JSX_ELEMENT_TYPES = frozenset({"jsx_opening_element", "jsx_self_closing_element"})
 
 REFERENCE_CONTEXTS = frozenset({
-    "field", "parameter_type", "return_type", "generic_arg", "attribute", "value", "type",
+    "field", "parameter_type", "return_type", "local_type", "generic_arg",
+    "attribute", "value", "type",
 })
 
 def _source_location(line: int | str | None) -> str | None:
@@ -1331,6 +1332,72 @@ def _java_method_receiver_types(
         table.pop(name, None)
     table.update({f"this.{name}": type_name for name, type_name in field_types.items()})
     return table
+
+
+def _java_local_type_refs(
+    method_node,
+    source: bytes,
+) -> list[tuple[str, str, int]]:
+    """``(name, role, line)`` for Java local declaration types.
+
+    Covers ordinary locals, enhanced-for variables, try-with-resources
+    resources, and catch formal parameters (including multi-catch). A lambda
+    has no method node of its own, so locals declared in a lambda body are
+    credited to the enclosing method. Locals in a nested or anonymous type's
+    methods are left to those methods, which are walked as scopes of their
+    own.
+    """
+    body = method_node.child_by_field_name("body")
+    if body is None:
+        return []
+    refs: list[tuple[str, str, int]] = []
+    stack = list(reversed(body.children))
+    while stack:
+        node = stack.pop()
+        if node.type in (
+            "method_declaration",
+            "constructor_declaration",
+            "compact_constructor_declaration",
+            "class_declaration",
+            "interface_declaration",
+            "record_declaration",
+            "enum_declaration",
+            "annotation_type_declaration",
+            "class_body",
+            "interface_body",
+            "enum_body_declarations",
+            "annotation_type_body",
+        ):
+            continue
+        if node.type in (
+            "local_variable_declaration",
+            "enhanced_for_statement",
+            "resource",
+            "catch_formal_parameter",
+        ):
+            if node.type == "catch_formal_parameter":
+                # Multi-catch types sit under catch_type rather than a
+                # `type` field; collecting from it yields one ref per
+                # alternative.
+                type_node = next(
+                    (child for child in node.children
+                     if child.type == "catch_type"),
+                    None,
+                )
+            else:
+                # An existing-variable resource (`try (existing)`) has no
+                # type field and declares nothing new.
+                type_node = node.child_by_field_name("type")
+            if type_node is not None:
+                declared: list[tuple[str, str]] = []
+                # `var` is an inferred type, not a reference to a type named
+                # var; type parameters in scope are likewise not references.
+                skip = _java_type_parameters_in_scope(type_node, source) | {"var"}
+                _java_collect_type_refs(type_node, source, False, declared, skip)
+                line = node.start_point[0] + 1
+                refs.extend((name, role, line) for name, role in declared)
+        stack.extend(reversed(node.children))
+    return refs
 
 
 def _java_has_modifier(declaration_node, modifier: str) -> bool:
@@ -14454,6 +14521,12 @@ def _extract_generic(
                         target_nid = ensure_named_node(ref_name, line)
                         if target_nid != func_nid:
                             add_edge(func_nid, target_nid, "references", line, context=ctx)
+                for ref_name, role, local_line in _java_local_type_refs(node, source):
+                    ctx = "generic_arg" if role == "generic_arg" else "local_type"
+                    target_nid = ensure_named_node(ref_name, local_line)
+                    if target_nid != func_nid:
+                        add_edge(func_nid, target_nid, "references", local_line,
+                                 context=ctx)
                 annotation_targets: set[str] = set()
                 for anno_name, anno_raw in _java_annotation_names(node, source):
                     # Inline-qualified: keep the dotted name (#2504); see the
